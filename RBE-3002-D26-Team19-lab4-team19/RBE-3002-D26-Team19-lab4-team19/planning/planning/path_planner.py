@@ -26,6 +26,10 @@ from scipy import ndimage
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 
+import numpy as np
+from std_msgs.msg import Bool
+
+
 class GraphNode():
     def __init__(self,pose,parent,cost):
         self.pose = pose
@@ -61,7 +65,7 @@ class PathPlanner(Node):
             reliability = ReliabilityPolicy.RELIABLE
         )
 
-        tlocqos2 = QoSProfile(
+        self.tlocqos2 = QoSProfile(
             history = HistoryPolicy.KEEP_LAST, 
             depth = 20,
             durability = DurabilityPolicy.TRANSIENT_LOCAL,
@@ -82,13 +86,13 @@ class PathPlanner(Node):
         self.path_publisher = self.create_publisher(GridCells, '/path_planner/path', tlocqos)
         self.map_publisher = self.create_publisher(Path, '/nav_path', 10)
         self.robot_point_sub = self.create_subscription(Point, '/robot_point', self.update_point, 10, callback_group = self.cb_group)
-
-
+        # self.path_done_sub = self.create_subscription(Bool, '/path_done', self.path_done_callback, 10, callback_group= self.cb_group)
+        
+        self.pub_busy = self.create_publisher(Bool, '/busy_update', tlocqos)
 
 
         # TODO: Create service to process GetPlan service requests. See https://docs.ros.org/en/humble/p/nav_msgs/srv/GetPlan.html
-        self.serv_get_plan = self.create_service(GetPlan, 'request_plan', self.plan_path)
-        self.get_logger().info("path planner node initalized!")
+        self.serv_get_plan = self.create_service(GetPlan, 'request_plan', self.plan_path, callback_group=self.cb_group)
 
         # numpy array of cell values
         self.map = None
@@ -98,13 +102,17 @@ class PathPlanner(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        self.padding = 1
+        self.padding = 4
 
         self.graph = {}
         self.point = Point()
         self.point.x = 0.
         self.point.y = 0.
         self.point.z = 0.
+        self.start_pose = True
+
+        self.list_path = []
+        
 
     def clicked_point(self, msg: PointStamped):
         """
@@ -133,10 +141,9 @@ class PathPlanner(Node):
         Gets current point and saves input point as robot_point
         """
         self.point = msg
-        # print(self.point)
-
-
-
+        self.start_pose = msg
+        if self.start_pose:
+            self.start_pose = False
 
 
     @staticmethod
@@ -149,8 +156,19 @@ class PathPlanner(Node):
         """
         # INDIVIDUAL
         d_size = padding * 2 + 1
+        g_size = 15
+
+        # mask = original_map == 100
         new_map = cv.dilate(original_map, np.ones((d_size,d_size), dtype=np.uint8))
+        mask1 = new_map == 100
+        # new_map[mask] = 200
+
+        mask = new_map == -1
+        new_map = cv.GaussianBlur(new_map, (g_size,g_size), 0)
+        new_map[mask] = -1
+        new_map[mask1] = 100
         return new_map
+        
 
 
     def handle_map(self, map:OccupancyGrid):
@@ -160,10 +178,9 @@ class PathPlanner(Node):
         :param map      OccupancyGrid   The current map.
         """
         # INDIVIDUAL
-        self.get_logger().info("map recieved")
 
         # TODO Convert map to 2D numpy array (See np.asarray)
-        map_array = np.asarray(map.data, dtype=np.uint8).reshape(map.info.height, map.info.width)
+        map_array = np.asarray(map.data, dtype=np.int16).reshape(map.info.height, map.info.width)
 
         # TODO Expand obstacles so your map represents where the robots center could be. 
         expanded_obstacles = self.obstacle_expansion(map_array, self.padding)
@@ -171,12 +188,15 @@ class PathPlanner(Node):
         one_dimensional = []
         for row in expanded_obstacles:
             for col in row:
-                one_dimensional.append(col)
+                val = int(col)
+                if val > 100:
+                    val = -1
+                one_dimensional.append(val)
         
-        np.array(expanded_obstacles)
-
+        # print(one_dimensional)
         # TODO Store safe numpy array map to self.map and MapMetaData as member variables
-        self.map = np.array(one_dimensional, dtype=np.uint8)
+        
+        self.map = np.array(one_dimensional, dtype=np.int16)
         self.map_data = map.info
 
         # TODO Create OccupancyGrid from safe numpy array map
@@ -184,16 +204,36 @@ class PathPlanner(Node):
         new_grid.header.stamp = self.get_clock().now().to_msg()
         new_grid.header.frame_id = 'map'
         new_grid.info = self.map_data
-        new_grid.data = self.map
+        new_grid.data = self.map.tolist()
 
         # print(one_dimensional)
-        obs = self.get_obs()
-        self.draw_obs(obs)
-        safe = self.get_safe()
-        self.draw_safe(safe)
+        # obs = self.get_obs()
+        # self.draw_obs(obs)
+        # safe = self.get_safe()
+        # self.draw_safe(safe)
+
+        msg = Bool()
+
+        if len(self.list_path) > 0: 
+            for p in self.list_path: 
+                if self.get_cell_value(p) > 90: 
+                    self.get_logger().info(f'path in obstable changing !!!!')
+
+                    msg.data = True
+        else: 
+            msg.data = False
+
+        self.pub_busy.publish(msg)
+
 
         # TODO Publish safe OccupancyGrid
         self.pub_map_safe.publish(new_grid)
+
+
+
+
+
+    
 
     def get_obs(self): 
         row_len = self.map_data.width
@@ -352,10 +392,29 @@ class PathPlanner(Node):
         # takes in grid coordinates
         if self.map is None:
             return -1
+        if p is None: 
+            return 200
         x, y = p
         width = self.map_data.width
         height = self.map_data.height
+        # if x+ y*width < - len(self.map): 
+        #     x+=2
+        # if x+ y*width > len(self.map): 
+        #     x-=2
+        if x+ y*width < 0 or x+ y*width > len(self.map): 
+            return -1
         return self.map[x+ y*width]
+    
+    
+    def set_cell_value(self, p: tuple[int, int], value: int) -> int:
+        # takes in grid coordinates
+        if self.map is None:
+            return -1
+        x, y = p
+        width = self.map_data.width
+        height = self.map_data.height
+        self.map[x+ y*width] = value
+
 
 
     def neighbors_of_4(self,p: tuple[int, int]) -> list[tuple[int, int]]:
@@ -409,8 +468,9 @@ class PathPlanner(Node):
         }
         safe = []
         for neighbor in neighbors:
-            if self.get_cell_value(neighbor) < 50:
-                safe.append(neighbor)
+            if neighbor[0] < self.map_data.width and neighbor[1]<self.map_data.height:
+                if self.get_cell_value(neighbor) >= 0 and self.get_cell_value(neighbor) < 50: 
+                    safe.append(neighbor)
         return safe
     
     def neighbor_dir(self, p): 
@@ -424,6 +484,17 @@ class PathPlanner(Node):
         bl = (x-1, y-1)
         br = (x+1, y-1)
         neighbors = [left, right, top, bottom, tl, tr, bl, br]
+        for n in neighbors: 
+            temp_n = [n[0], n[1]]
+            if n[0] < self.map_data.width: 
+                temp_n[0] += 1
+            if n[0] > self.map_data.width: 
+                temp_n[0] -= 1
+            if n[1] < self.map_data.height: 
+                temp_n[1] += 1
+            if n[1] < self.map_data.height: 
+                temp_n[1] -= 1
+            n = tuple(temp_n)
         ndirs = {
             left:0, 
             right:1, 
@@ -445,7 +516,9 @@ class PathPlanner(Node):
 
         """
         # INDIVIDUAL
-        cost = self.euclidean_distance(p1, p2) + self.get_cell_value(p1) + self.get_cell_value(p2)
+        p1_cost = self.get_cell_value(p1) if self.get_cell_value(p1) >= 0 else 100
+        p2_cost = self.get_cell_value(p2) if self.get_cell_value(p2) >= 0 else 100
+        cost = self.euclidean_distance(p1, p2) + (p1_cost + p2_cost)**2
         return cost
 
     def draw_visited(self,visited):
@@ -499,9 +572,11 @@ class PathPlanner(Node):
         :return
 
         """
-        # GROUP
+        # Temporarily remove map subscriber to avoid breaks
+        # self.destroy_subscription(self.sub_map)
+        # self.sub_map = None
 
-        #use GraphNode and PriorityQueue
+        # Puts values into a PriorityQueue to explore
         frontier = PriorityQueue()
         frontier.put(start, 0)
         came_from = {}
@@ -513,6 +588,12 @@ class PathPlanner(Node):
         visited[start] = start
         while not frontier.empty():
             current = frontier.get()
+            
+            test = []
+            for v in visited: 
+                test.append(v)
+            #
+            # self.draw_visited(test)
 
             if current == goal:
                 break
@@ -525,31 +606,47 @@ class PathPlanner(Node):
                     frontier.put(next, priority)
                     came_from[next] = current
                     visited[next] = next
+
+        # Create and print the explored and actual
+        # self.sub_map = self.create_subscription(OccupancyGrid, '/map', self.handle_map, self.tlocqos2, callback_group=self.cb_group)
+
         for node in came_from:
             new_node = GraphNode(node, came_from[node], cost_so_far[node])
             self.graph[node] = new_node
 
+        if goal not in came_from:
+            waveform = list(visited.keys())
+            #self.draw_visited(waveform)
+            return []
+        
+        current = goal
+        path = [current]
         # print(goal)
         # print(came_from)
         # print(came_from[(17, 17)])
         # print(came_from[goal])
-        next = came_from[goal]
+        #next = came_from[goal]
         # print(next)
         # print(cost_so_far[goal])
-        path = [goal, next]
-        while not next == start:
-            next = came_from[next]
-            path.append(next)
-
-        waveform = []
-        for value in visited:
-            waveform.append(value)
+        #path = [goal, next]
+        while current != start:
+            current = came_from[current]
+            if current is None:
+                return []
+            path.append(current)
+            #next = came_from[next]
+            #path.append(next)
+        
+        waveform = list(visited.keys())
+        #waveform = []
+        #for value in visited:
+            #waveform.append(value)
 
         # print(visited)
         path.reverse()
         # print(visited)
         self.draw_path(path)
-        self.draw_visited(waveform)
+        #self.draw_visited(waveform)
 
         return path
 
@@ -566,17 +663,15 @@ class PathPlanner(Node):
         if self.map is None:
             raise ValueError("No map.")
         # TODO: Find cell index of start and goal poses in map
-        # print(request, '\n\n\n\n\n', response)
-        #start = PointStamped()
-        #start.header.stamp = self.get_clock().now().to_msg()
-        #start.header.frame_id = 'odom'
+
         
         #start.point = request.start.pose.position
         start = self.point
         goal = request.goal.pose.position
         # print(self.grid_to_world(self.map_data, (29, 34)))
         msg = PointStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        #msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = self.map_data.map_load_time
         msg.header.frame_id = "odom"
         msg.point.x = start.x
         msg.point.y = start.y
@@ -591,33 +686,55 @@ class PathPlanner(Node):
         #start = start.pose.position
 
         start_map = self.world_to_grid(self.map_data, start)
-        goal_map = self.world_to_grid(self.map_data, goal)
-        # TODO: Calculate a path using A* 
-        # print(start_map, goal_map)
-        # print(self.a_star(tuple(start_map), tuple(goal_map)))
-        list_path = self.a_star(tuple(start_map), tuple(goal_map))
-        # print(list_path)
-        waypoints = []
-        prev_dir = -1
-        for i, pnt in enumerate(list_path[1:]): 
-            prev_pnt = list_path[i]
-            neighbors = (self.neighbors_of_8(pnt))
-            # print(prev_pnt, neighbors)
-            curr_dir = (self.neighbor_dir(prev_pnt)[pnt])
-            if prev_dir != curr_dir or pnt == list_path[len(list_path)-1]: 
-                waypoints.append(pnt)
-            prev_dir = curr_dir
+        if(goal.z != 1.0):
+            goal_map = self.world_to_grid(self.map_data, goal)
+        else:
+            goal_map = (int(goal.x), int(goal.y))
+
+
+        
+
+        while self.get_cell_value(goal_map) < 0: 
+            # self.get_logger().info(f'goal in obstacle. fetching neighbors instead')
+            neighbors = self.neighbors_of_8(goal_map)
             for n in neighbors: 
-                if n == prev_pnt: 
-                    # print(n)
-                    pass
-        print(waypoints)
-        list_path = waypoints
-        # TODO: Return your path 
+                if self.get_cell_value(n) >= 0: 
+                    goal_map = n
+    
+        
+
+
+        # TODO: Calculate a path using A* 
+
+        list_path = self.a_star(tuple(start_map), tuple(goal_map))
+
+        if len(list_path)== 0:
+            response.plan =Path()
+
+
+            return response
+        
+        # print(list_path)
+
+
+        skip = 10
+        if len(list_path) > skip: 
+            waypoints = []
+            for i, pnt in enumerate(list_path[2:]): 
+                    # if (i%skip == 0 or pnt == list_path[-1]) and self.get_cell_value(pnt) < 85: 
+                    if (i%skip == 0 or pnt == list_path[-1]): 
+                        waypoints.append(pnt)
+            list_path = waypoints
+
+        self.list_path = list_path
+
+
+
         path_message = self.build_path_message(list_path)
         path_message.header.frame_id = 'robot_path'
-        path_message.header.stamp = self.get_clock().now().to_msg()
-        self.map_publisher.publish(path_message)
+        path_message.header.stamp = self.map_data.map_load_time
+
+        response.plan = path_message
 
         return response
 
@@ -648,7 +765,7 @@ def main(args=None):
     rclpy.init(args=args)
     # TODO: add your node
     planner = PathPlanner()
-    executor = MultiThreadedExecutor(num_threads=20)
+    executor = MultiThreadedExecutor(num_threads=40)
     executor.add_node(planner)
     try:
         executor.spin()

@@ -24,6 +24,8 @@ import re
 import os
 # from rclpy import time 
 
+from std_msgs.msg import Bool
+
 
 class Controller(Node):
     def __init__(self):
@@ -42,13 +44,17 @@ class Controller(Node):
         self.sub_nav_path = self.create_subscription(Path, '/nav_path', 
                                                  self.handle_path, 10, callback_group=self.cb_group)
         # TODO: Subscribe to the '/move_base_simple/goal' topic that contains PoseStamped messages published by RVIZ 
-        self.sub_move_base_simple = self.create_subscription(PoseStamped, '/move_base_simple/goal', 
+        self.sub_move_base_simple = self.create_subscription(PoseStamped, '/blank', 
                                                  self.go_to, 10, callback_group=self.cb_group)
         # TODO: Publish TwistStamped messages to the '/cmd_vel' topic.
         self.pub_cmd_vel = self.create_publisher(TwistStamped, '/cmd_vel', 10)
 
         self.pub_path = self.create_publisher(Path, '/nav_path', 10)
         self.robot_point = self.create_publisher(Point, '/robot_point', 10)
+        self.path_done_pub = self.create_publisher(Bool, '/path_done', 10)
+        self.pub_start = self.create_publisher(PoseStamped, '/robot_start', 10)
+
+        self.sub_stop = self.create_subscription(Bool, '/stop', self.stop, 10, callback_group= self.cb_group)
 
 
         # TODO: create a callback group for the '/odom', '/move_base_simple/goal '/nav_path' subscriptions
@@ -97,9 +103,17 @@ class Controller(Node):
         self.ang_vel = 0.0
         self.goal_dist = 0.0
         self.goal_ang = 0.0
+        self.proportional = 0
+
+        self.path_bool = False
+        self.path_override = False
 
 
-
+    def stop(self, msg: Bool): 
+        if msg: 
+            self.send_speed(0,0)
+            time.sleep(90010018)
+        
 
     def input_cb(self, p):
         funct = self.get_parameter('function').value
@@ -124,8 +138,8 @@ class Controller(Node):
         if funct == 'smooth_drive':
             self.smooth_drive(goal_dist, 0)
 
-
     def add_path(self):
+        """ Adds a path from a file for a pre-made path """
         path = (Path())
         # print(test)
         file_path = os.path.join(pathlib.home(), 'path.txt')
@@ -162,34 +176,38 @@ class Controller(Node):
 
 
         # print(path)
-        # self.get_logger().info(f'{path}')
         self.pub_path.publish( path )
 
-        self.get_logger().info(f'Add path works')
 
 
     def update_odometry(self, msg: Odometry):
         '''
-        A callback that updates the current pose of the robot
+        A callback that updates the current pose of the robot and publishes it
         :param msg [Odometry] the current odometry information
         '''
-
-
+        # Position
         self.px = msg.pose.pose.position.x
         self.py = msg.pose.pose.position.y
-        # print(msg)
+        # Orientation found around z-axis
         quat = msg.pose.pose.orientation
         (roll , pitch , yaw) = Rotation.from_quat([ quat.x, quat.y, quat.z, quat.w]).as_euler('xyz')
         self.pth = yaw
-
 
         robot_point = Point()
         robot_point.x = self.px
         robot_point.y = self.py
         robot_point.z = 0.0
+        # Send point
         self.robot_point.publish(robot_point)
 
+        pathPose = PoseStamped()
+        pathPose.header.stamp = self.get_clock().now().to_msg()
+        pathPose.header.frame_id = 'map'
 
+        pathPose.pose.position.x = self.px
+        pathPose.pose.position.y = self.py
+
+        self.pub_start.publish(pathPose)
 
     def send_speed(self, linear_speed: float, angular_speed: float): 
         '''
@@ -197,17 +215,6 @@ class Controller(Node):
         :param linear_speed  [float] [m/s]   The forward linear speed.
         :param angular_speed [float] [rad/s] The angular speed for rotating around the body center.
         '''
-        msg_cmd_vel = TwistStamped()
-        msg_cmd_vel.twist.linear.x = linear_speed
-        msg_cmd_vel.twist.linear.y = 0.0
-        msg_cmd_vel.twist.linear.z = 0.0
-        msg_cmd_vel.twist.angular.x = 0.0
-        msg_cmd_vel.twist.angular.y = 0.0
-        msg_cmd_vel.twist.angular.z = angular_speed
-        # TODO: publish the message, 
-        # hint: remember what message type the topic '/cmd_vel' expects
-
-        # Create twist message
         msg_cmd_vel = TwistStamped()
 
         msg_cmd_vel.header.stamp = self.get_clock().now().to_msg()
@@ -225,7 +232,6 @@ class Controller(Node):
         # Send command
         self.pub_cmd_vel.publish( msg_cmd_vel )
     
-
     def drive(self, distance: float, linear_speed: float):
         '''
         Drives the robot in a straight line.
@@ -235,19 +241,20 @@ class Controller(Node):
         if not self.drive_bool: 
             self.initx = self.px
             self.inity = self.py
-        # print('test')
+        # Error is euclidean distance to goal
         error = math.sqrt((self.px - self.initx)**2 + (self.py - self.inity)**2)
+        # Account for backwards motions
         if (distance < 0 and linear_speed > 0) or (distance > 0 and linear_speed < 0): 
-            print('opposing directions please change')
             linear_speed = -linear_speed
+        # Continue until distance from intial has reached goal error
         while error < distance: 
             error = math.sqrt((self.py - self.inity)**2 + (self.px - self.initx)**2)
-            print(distance, error)
             time.sleep(.01)
             self.send_speed(linear_speed, 0)
-            
+            if self.path_override:
+                break
+        # Stop at end
         self.send_speed(0, 0)
-        print("Done")        
 
     def rotate(self, angle: float, angular_speed: float):
         '''
@@ -255,65 +262,80 @@ class Controller(Node):
         :param angle         [float] [rad]   The distance to cover.
         :param angular_speed [float] [rad/s] The angular speed.
         '''
-
+        proportional = 1.25
+        # Account for pi, -pi discrepancies and negative rotations
         if angle > math.pi or angle < -math.pi: 
             angle = angle%math.pi
         if (angle-self.pth < 0 and angular_speed > 0) or (angle-self.pth > 0 and angular_speed < 0): 
-            print('opposing directions please change')
             angular_speed = -angular_speed
-            # self.rot_bool = False
+        # Error is total amount left to turn
         error = angle - self.pth
-        while abs(error) > 0.04: 
-            print(angle, self.pth, error)
+        # While error is not +- 0.1 rads, keep turning
+        while abs(error) > 0.075: 
             error = angle - self.pth
+            angular_speed = proportional * error
             self.send_speed(0, angular_speed)
-            time.sleep(.0001)
-        self.send_speed(0, 0)
-        print("Done")
-    
+            if self.path_override: 
+                break
+        # Stop when done
+        self.send_speed(0, 0)    
 
     def go_to(self, msg: PoseStamped):
         '''
         Uses rotate() and drive() to get to a specific pose.
         :param msg [PoseStamped] The target or "goal" pose.
         '''
-        # Note, what frame is the pose in? What frame is your x/y robot position in?
-
-        msg.header.frame_id =  'map'
-        msg.header.stamp = self.get_clock().now()
+        # Transform incoming goal from map to odom frame
+        msg.header.frame_id = 'map'
         transformed_pose = self.tf_buffer.transform(msg, "odom")
         
-
+        # Find the goal position, distance, and angle
         goalx = transformed_pose.pose.position.x 
         goaly = transformed_pose.pose.position.y 
 
         self.goal_dist = math.sqrt((goalx-self.px)**2 + (goaly-self.py)**2)
-        self.lin_vel = 5.
+        self.lin_vel = .1
 
         self.goal_ang = math.atan2(goaly-self.py, goalx-self.px) 
-        self.ang_vel = 1
+        self.ang_vel = .25
 
-        print('going to location')
+        # Rotate then drive to point
         self.rotate(self.goal_ang, self.ang_vel)
         self.drive(self.goal_dist, self.lin_vel)
+        #self.smooth_drive(self.goal_dist, self.lin_vel)
 
-
-
-
-        
-
-     
-    
     def handle_path(self, path:Path):
         '''
         A callback function that handles iterating through a path.
         :param path [Path] The path that the robot will drive.
         '''
+        # If not currently pathing
+        if not self.path_bool: 
+            self.path_bool = True 
+            self.path_override = False
 
-        self.get_logger().info("Received new path! ")
-        for pose in path.poses: 
-            self.go_to(pose)
-        self.get_logger().info("Done! ")
+            # If path exists then iterate over it
+            if len(path.poses) ==0:
+                done_msg = Bool()
+                done_msg.data = True
+                self.path_done_pub.publish(done_msg)
+            for pose in path.poses: 
+                pose.header.stamp = path.header.stamp
+                self.go_to(pose)
+                if self.path_override: 
+                    break
+
+            done_msg = Bool()
+            done_msg.data = True
+            self.path_done_pub.publish(done_msg)
+
+            self.path_bool = False
+        # If already pathing, override with new path
+        else: 
+            self.path_override = True
+            self.path_bool = False
+            self.get_logger().info("Ignoring new path")
+            return
 
     def smooth_drive(self, distance: float, linear_speed: float):
         '''
@@ -321,8 +343,9 @@ class Controller(Node):
         :param distance     [float] [m]   The distance to cover.
         :param linear_speed [float] [m/s] The maximum forward linear speed.
         '''
-        # EXTRA CREDIT
-        kp = 0.9
+        # Same logic as normal drive, but proportional speed
+        # Unused in final implementation
+        kp = 2
         if not self.drive_bool: 
             self.initx = self.px
             self.inity = self.py
@@ -333,29 +356,22 @@ class Controller(Node):
         while error < distance: 
             error = math.sqrt((self.py - self.inity)**2 + (self.px - self.initx)**2)
             amount_left = distance - error
-            time.sleep(.01)
             self.send_speed(kp * amount_left, 0)     
         self.send_speed(0, 0)
     
 def main(args=None):
     rclpy.init(args=args)
-    # TODO: add node, should also be looking at executors...
     controller = Controller()
     executor = MultiThreadedExecutor(num_threads=20)
     executor.add_node(controller)
     try:
-        # TODO: spin the executor
         executor.spin()
     except KeyboardInterrupt: # when 'ctrl + C' is pressed
         executor.shutdown()
         controller.destroy_node()
         rclpy.shutdown()
-    # TODO: shutdown() and destroy_node()
-
-
     executor.destroy_node()
     rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()

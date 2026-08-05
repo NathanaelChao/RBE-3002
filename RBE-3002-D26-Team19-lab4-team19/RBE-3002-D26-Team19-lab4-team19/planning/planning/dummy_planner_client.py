@@ -66,15 +66,7 @@ class DummyClient(Node):
 
 
 
-        self.future.add_done_callback(self.response_cb)
-
-        # while rclpy.ok(): 
-        #     rclpy.spin_once
-        # self.get_logger().info(f'\n\n\n {self.future.result().plan} \n\n\n\n')
-
-
-        # self.executor.spin_until_future_complete(self.future)
-        # self.publisher_.publish(self.future.result().plan)
+        future.add_done_callback(self.response_cb)
 
     def response_cb(self, future): 
         try: 
